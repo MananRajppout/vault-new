@@ -1,378 +1,243 @@
+// import.js — chat import routes
+// 1. /api/import/platform — import JSON export (Claude/ChatGPT/Gemini)
+// 2. /api/import/url — fetch public share URL and import
+
 import { Router } from 'express'
-import { query, getOne, getMany } from '../db/index.js'
+import { query, getMany } from '../db/index.js'
+import https from 'https'
+import http from 'http'
 
 const router = Router()
 
-// ── PARSERS ───────────────────────────────────────────────────────────
+// ── HELPERS ───────────────────────────────────────────────────────────
 
-function parseClaudeExport(raw) {
-  // Claude exports conversations.json as array of conversations
-  const convs = Array.isArray(raw) ? raw : [raw]
-  const results = []
-
-  for (const conv of convs) {
-    try {
-      const messages = []
-      const chatMsgs = conv.chat_messages || conv.messages || []
-
-      for (const msg of chatMsgs) {
-        // Extract text content
-        let content = ''
-        if (typeof msg.text === 'string') {
-          content = msg.text
-        } else if (typeof msg.content === 'string') {
-          content = msg.content
-        } else if (Array.isArray(msg.content)) {
-          content = msg.content.map(c => typeof c === 'string' ? c : c.text || '').join('\n')
-        }
-
-        // Extract attachments/files
-        const attachments = []
-        if (msg.attachments?.length) {
-          msg.attachments.forEach(a => {
-            attachments.push({
-              filename: a.file_name || a.filename || 'attachment',
-              type: a.file_type || a.content_type || 'file',
-              size: a.file_size || a.size || 0,
-              content: a.extracted_content || a.content || null
-            })
-          })
-        }
-        if (msg.files?.length) {
-          msg.files.forEach(f => {
-            attachments.push({
-              filename: f.file_name || f.name || 'file',
-              type: f.file_type || 'file',
-              size: f.file_size || 0,
-              content: null
-            })
-          })
-        }
-
-        messages.push({
-          role: msg.sender === 'human' ? 'user' : 'assistant',
-          content: content.trim(),
-          created_at: msg.created_at || new Date().toISOString(),
-          attachments,
-          source: msg.sender === 'human' ? 'user' : 'claude'
-        })
+function fetchUrl(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(url)
+    const lib = parsedUrl.protocol === 'https:' ? https : http
+    const req = lib.request({
+      hostname: parsedUrl.hostname,
+      path: parsedUrl.pathname + parsedUrl.search,
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; POMVault/1.0)',
+        'Accept': 'application/json, text/html, */*',
+        ...headers
       }
-
-      results.push({
-        title: conv.name || conv.title || 'Claude Chat',
-        source: 'claude',
-        created_at: conv.created_at || new Date().toISOString(),
-        updated_at: conv.updated_at || new Date().toISOString(),
-        external_id: conv.uuid || conv.id || null,
-        messages: messages.filter(m => m.content.trim())
-      })
-    } catch(e) { continue }
-  }
-
-  return results
+    }, res => {
+      let data = ''
+      res.on('data', d => data += d)
+      res.on('end', () => resolve({ status: res.statusCode, body: data, headers: res.headers }))
+    })
+    req.setTimeout(15000, () => { req.destroy(); reject(new Error('Request timed out')) })
+    req.on('error', reject)
+    req.end()
+  })
 }
 
-function parseChatGPTExport(raw) {
-  const convs = Array.isArray(raw) ? raw : [raw]
-  const results = []
-
-  for (const conv of convs) {
-    try {
-      const messages = []
-
-      // ChatGPT uses a tree mapping - traverse from root to leaves
-      const mapping = conv.mapping || {}
-
-      // Find root nodes (no parent or parent not in mapping)
-      const allIds = new Set(Object.keys(mapping))
-
-      // Build ordered list by traversing the tree
-      const visited = new Set()
-      function traverse(nodeId) {
-        if (!nodeId || visited.has(nodeId)) return
-        visited.add(nodeId)
-        const node = mapping[nodeId]
-        if (!node) return
-
-        const msg = node.message
-        if (msg && msg.content) {
-          let content = ''
-          const ct = msg.content.content_type
-          if (ct === 'text' || ct === 'code') {
-            const parts = msg.content.parts || []
-            content = parts.map(p => typeof p === 'string' ? p : (p?.text || '')).join('')
-          } else if (ct === 'multimodal_text') {
-            const parts = msg.content.parts || []
-            content = parts.map(p => typeof p === 'string' ? p : (p?.text || '')).join('')
-          } else if (ct === 'tether_browsing_display') {
-            content = '[Web browsing result]'
-          } else if (ct === 'execution_output') {
-            content = msg.content.text || ''
-          }
-
-          const role = msg.author?.role
-          if (content.trim() && (role === 'user' || role === 'assistant')) {
-            const ts = msg.create_time
-              ? new Date(msg.create_time * 1000).toISOString()
-              : new Date().toISOString()
-            messages.push({
-              role: role,
-              content: content.trim(),
-              created_at: ts,
-              attachments: [],
-              source: role === 'user' ? 'user' : 'chatgpt'
-            })
-          }
-        }
-
-        // Visit children in order
-        const children = node.children || []
-        children.forEach(childId => traverse(childId))
-      }
-
-      // Find root: node whose parent is null or not in mapping
-      const roots = Object.values(mapping).filter(n => !n.parent || !allIds.has(n.parent))
-      roots.forEach(r => traverse(r.id))
-
-      const ct = conv.create_time
-        ? new Date(conv.create_time * 1000).toISOString()
-        : new Date().toISOString()
-      const ut = conv.update_time
-        ? new Date(conv.update_time * 1000).toISOString()
-        : ct
-
-      results.push({
-        title: conv.title || 'ChatGPT Conversation',
-        source: 'chatgpt',
-        created_at: ct,
-        updated_at: ut,
-        external_id: conv.id || null,
-        messages: messages.filter(m => m.content.trim())
-      })
-    } catch(e) { continue }
+async function saveChat(title, source, messages, repo = null) {
+  const r = await query(
+    'INSERT INTO chats (title, source, repo, starred) VALUES ($1,$2,$3,false) RETURNING *',
+    [title || 'Imported Chat', source, repo]
+  )
+  const chat = r.rows[0]
+  let saved = 0
+  for (const msg of messages) {
+    if (!msg.content?.trim()) continue
+    await query(
+      'INSERT INTO chat_messages (chat_id, role, content, source) VALUES ($1,$2,$3,$4)',
+      [chat.id, msg.role, msg.content.slice(0, 100000), source]
+    ).catch(() => {})
+    saved++
   }
-
-  return results
+  await query('UPDATE chats SET updated_at=NOW() WHERE id=$1', [chat.id])
+  return { chat, saved }
 }
 
-function parseGeminiExport(raw) {
-  // Gemini Takeout is very limited - just activity logs
-  // Format varies: could be array of activity items or conversations
-  const results = []
+// ── PARSE CLAUDE EXPORT ────────────────────────────────────────────────
+function parseClaudeExport(data) {
+  const convs = Array.isArray(data) ? data : [data]
+  const result = []
+  for (const conv of convs) {
+    const messages = []
+    const rawMsgs = conv.chat_messages || conv.messages || []
+    for (const msg of rawMsgs) {
+      let content = ''
+      if (typeof msg.content === 'string') content = msg.content
+      else if (typeof msg.text === 'string') content = msg.text
+      else if (Array.isArray(msg.content)) {
+        content = msg.content.filter(b => b.type === 'text').map(b => b.text).join(' ')
+      }
+      const role = (msg.sender === 'human' || msg.role === 'user') ? 'user' : 'assistant'
+      if (content.trim()) messages.push({ role, content })
+    }
+    if (messages.length) result.push({ title: conv.name || conv.title || 'Claude Chat', messages })
+  }
+  return result
+}
 
-  const items = Array.isArray(raw) ? raw : (raw.items || raw.conversations || [raw])
+// ── PARSE CHATGPT EXPORT ───────────────────────────────────────────────
+function parseChatGPTExport(data) {
+  const convs = Array.isArray(data) ? data : [data]
+  const result = []
+  for (const conv of convs) {
+    const messages = []
+    const mapping = conv.mapping || {}
+    const nodes = Object.values(mapping).filter((n) => n.message?.content?.parts?.length)
+    nodes.sort((a, b) => (a.message?.create_time || 0) - (b.message?.create_time || 0))
+    for (const node of nodes) {
+      const msg = node.message
+      if (!msg) continue
+      const content = msg.content?.parts?.filter((p) => typeof p === 'string').join(' ') || ''
+      const role = msg.author?.role === 'user' ? 'user' : 'assistant'
+      if (content.trim() && role !== 'system') messages.push({ role, content })
+    }
+    if (messages.length) result.push({ title: conv.title || 'ChatGPT Chat', messages })
+  }
+  return result
+}
 
+// ── PARSE GEMINI EXPORT ────────────────────────────────────────────────
+function parseGeminiExport(data) {
+  const items = Array.isArray(data) ? data : [data]
+  const result = []
   for (const item of items) {
-    try {
-      // Try to extract any conversation data
-      const messages = []
-      const convMessages = item.conversations || item.messages || item.chat_messages || []
-
-      if (convMessages.length) {
-        convMessages.forEach(msg => {
-          const role = msg.role || (msg.author === 'user' ? 'user' : 'assistant')
-          const content = msg.content || msg.text || msg.parts?.join('\n') || ''
-          if (content.trim()) {
-            messages.push({
-              role: role === 'user' || role === 'human' ? 'user' : 'assistant',
-              content: content.trim(),
-              created_at: msg.timestamp || msg.created_at || item.time || new Date().toISOString(),
-              attachments: [],
-              source: role === 'user' ? 'user' : 'gemini'
-            })
-          }
-        })
-      }
-
-      const title = item.title || item.name || item.details?.[0]?.name || 'Gemini Chat'
-      const time = item.time || item.created_at || new Date().toISOString()
-
-      if (messages.length || title !== 'Gemini Chat') {
-        results.push({
-          title,
-          source: 'gemini',
-          created_at: time,
-          updated_at: item.updated_at || time,
-          external_id: item.id || null,
-          messages
-        })
-      }
-    } catch(e) { continue }
+    if (!item.activity) continue
+    const messages = []
+    for (const act of item.activity) {
+      if (act.query) messages.push({ role: 'user', content: act.query })
+      if (act.response) messages.push({ role: 'assistant', content: act.response })
+    }
+    if (messages.length) result.push({ title: 'Gemini Chat ' + (item.date || ''), messages })
   }
-
-  return results
+  return result
 }
 
-function parseCursorExport(raw) {
-  // Cursor doesn't have official export - handle pasted JSON from cursor conversations
-  const convs = Array.isArray(raw) ? raw : [raw]
-  const results = []
-
-  for (const conv of convs) {
-    try {
-      const messages = []
-      const msgs = conv.messages || conv.chat_messages || conv.conversation || []
-
-      msgs.forEach(msg => {
-        const role = msg.role || msg.sender || msg.type
-        const content = msg.content || msg.text || msg.message || ''
-        if (content.trim()) {
-          messages.push({
-            role: role === 'user' || role === 'human' ? 'user' : 'assistant',
-            content: content.trim(),
-            created_at: msg.timestamp || msg.created_at || new Date().toISOString(),
-            attachments: [],
-            source: role === 'user' ? 'user' : 'cursor'
-          })
-        }
-      })
-
-      results.push({
-        title: conv.title || conv.name || 'Cursor Chat',
-        source: 'cursor',
-        created_at: conv.created_at || conv.timestamp || new Date().toISOString(),
-        updated_at: conv.updated_at || new Date().toISOString(),
-        external_id: conv.id || null,
-        messages
-      })
-    } catch(e) { continue }
-  }
-
-  return results
-}
-
-async function saveConversations(conversations, userId, repo) {
-  let saved = 0, skipped = 0, totalMessages = 0
-
-  for (const conv of conversations) {
-    try {
-      // Check duplicate by external_id
-      if (conv.external_id) {
-        const existing = await getOne(
-          'SELECT id FROM chats WHERE external_id=$1', [conv.external_id]
-        )
-        if (existing) { skipped++; continue }
-      }
-
-      // Save chat
-      const r = await query(
-        `INSERT INTO chats
-          (title, source, repo, created_at, updated_at, external_id, starred, sort_order)
-         VALUES ($1,$2,$3,$4,$5,$6,false,0) RETURNING id`,
-        [conv.title.slice(0, 200), conv.source, repo || null,
-         conv.created_at, conv.updated_at, conv.external_id || null]
-      )
-      const chatId = r.rows[0].id
-
-      // Save messages
-      for (const msg of conv.messages) {
-        await query(
-          `INSERT INTO chat_messages
-            (chat_id, role, content, source, created_at)
-           VALUES ($1,$2,$3,$4,$5)`,
-          [chatId, msg.role, msg.content, msg.source, msg.created_at]
-        )
-        totalMessages++
-
-        // Save attachments if any
-        for (const att of (msg.attachments || [])) {
-          await query(
-            `INSERT INTO chat_artifacts
-              (chat_id, filename, type, content)
-             VALUES ($1,$2,$3,$4)`,
-            [chatId, att.filename, att.type, att.content?.slice(0, 100000) || null]
-          )
-        }
-      }
-
-      saved++
-    } catch(e) { skipped++ }
-  }
-
-  return { saved, skipped, totalMessages }
-}
-
-// ── ROUTES ─────────────────────────────────────────────────────────────
-
-// POST /api/import/platform — import JSON export from any platform
+// ── POST /api/import/platform ──────────────────────────────────────────
 router.post('/platform', async (req, res) => {
   try {
-    const { platform, json_data, repo } = req.body
-    if (!platform || !json_data) {
-      return res.status(400).json({ error: 'platform and json_data required' })
-    }
-
-    let raw
-    try {
-      raw = typeof json_data === 'string' ? JSON.parse(json_data) : json_data
-    } catch(e) {
-      return res.status(400).json({ error: 'Invalid JSON: ' + e.message })
-    }
+    const { platform, json_data } = req.body
+    if (!json_data) return res.status(400).json({ error: 'json_data required' })
 
     let conversations = []
+    if (platform === 'claude')  conversations = parseClaudeExport(json_data)
+    else if (platform === 'chatgpt') conversations = parseChatGPTExport(json_data)
+    else if (platform === 'gemini')  conversations = parseGeminiExport(json_data)
+    else conversations = parseClaudeExport(json_data) // try claude format as default
 
-    switch (platform) {
-      case 'claude':
-        conversations = parseClaudeExport(raw)
-        break
-      case 'chatgpt':
-        conversations = parseChatGPTExport(raw)
-        break
-      case 'gemini':
-        conversations = parseGeminiExport(raw)
-        break
-      case 'cursor':
-        conversations = parseCursorExport(raw)
-        break
-      default:
-        return res.status(400).json({ error: 'Unknown platform: ' + platform })
+    if (!conversations.length) return res.status(400).json({ error: 'No conversations found in file. Make sure you selected the right platform.' })
+
+    let saved = 0
+    let totalMessages = 0
+    for (const conv of conversations.slice(0, 500)) { // max 500 convs at once
+      const r = await saveChat(conv.title, platform, conv.messages)
+      saved++
+      totalMessages += r.saved
     }
 
-    if (!conversations.length) {
-      return res.status(400).json({
-        error: 'No conversations found in the JSON. Make sure you exported the correct file.',
-        hint: platform === 'claude'
-          ? 'Claude: Settings → Privacy → Export Data → download conversations.json'
-          : platform === 'chatgpt'
-          ? 'ChatGPT: Settings → Data Controls → Export Data → conversations.json'
-          : platform === 'gemini'
-          ? 'Gemini: takeout.google.com → select Gemini Apps → export'
-          : 'Cursor: no official export — paste conversation JSON manually'
-      })
-    }
-
-    const result = await saveConversations(conversations, req.user.id, repo)
-
-    await query(
-      'INSERT INTO audit_log (event,user_id,user_email,detail) VALUES ($1,$2,$3,$4)',
-      ['IMPORT_CHATS', req.user.id, req.user.email,
-       `Imported ${result.saved} ${platform} chats (${result.skipped} skipped as duplicates)`]
-    )
-
-    res.json({
-      ok: true,
-      platform,
-      found: conversations.length,
-      saved: result.saved,
-      skipped: result.skipped,
-      messages: result.totalMessages
-    })
+    res.json({ ok: true, saved, messages: totalMessages, platform })
   } catch(err) {
     res.status(500).json({ error: err.message })
   }
 })
 
-// GET /api/import/status — check what's been imported
-router.get('/status', async (req, res) => {
+// ── POST /api/import/url ───────────────────────────────────────────────
+// Fetch a public Claude or ChatGPT share link and import the conversation
+router.post('/url', async (req, res) => {
   try {
-    const counts = await getMany(
-      `SELECT source, COUNT(*) as count,
-        MAX(created_at) as latest,
-        SUM((SELECT COUNT(*) FROM chat_messages WHERE chat_id=c.id)) as messages
-       FROM chats c GROUP BY source ORDER BY count DESC`
-    )
-    res.json(counts)
-  } catch(err) { res.status(500).json({ error: err.message }) }
+    const { url } = req.body
+    if (!url?.trim()) return res.status(400).json({ error: 'url required' })
+
+    let platform = 'other'
+    let title = 'Imported Chat'
+    let messages = []
+
+    // ── CLAUDE share links ─────────────────────────────────────────────
+    // Format: https://claude.ai/chat/share/UUID
+    if (url.includes('claude.ai')) {
+      platform = 'claude'
+      // Try Claude's share API
+      const shareId = url.split('/').pop()?.split('?')[0]
+      if (!shareId) return res.status(400).json({ error: 'Invalid Claude share URL' })
+
+      const r = await fetchUrl(`https://claude.ai/api/share/${shareId}`)
+      if (r.status === 200) {
+        try {
+          const data = JSON.parse(r.body)
+          title = data.name || data.title || 'Shared Claude Chat'
+          const rawMsgs = data.chat_messages || data.messages || []
+          for (const msg of rawMsgs) {
+            let content = ''
+            if (typeof msg.text === 'string') content = msg.text
+            else if (Array.isArray(msg.content)) {
+              content = msg.content.filter((b) => b.type === 'text').map((b) => b.text).join(' ')
+            }
+            const role = msg.sender === 'human' ? 'user' : 'assistant'
+            if (content.trim()) messages.push({ role, content })
+          }
+        } catch(e) {
+          return res.status(400).json({ error: 'Could not parse Claude share response. The link may be expired or private.' })
+        }
+      } else if (r.status === 404) {
+        return res.status(404).json({ error: 'Claude share link not found or expired. Make sure the conversation is set to public.' })
+      } else {
+        return res.status(400).json({ error: `Claude returned status ${r.status}. Link may be private or expired.` })
+      }
+    }
+
+    // ── CHATGPT share links ────────────────────────────────────────────
+    // Format: https://chatgpt.com/share/UUID
+    else if (url.includes('chatgpt.com/share') || url.includes('chat.openai.com/share')) {
+      platform = 'chatgpt'
+      const shareId = url.split('/share/').pop()?.split('?')[0]
+      if (!shareId) return res.status(400).json({ error: 'Invalid ChatGPT share URL' })
+
+      // ChatGPT share API
+      const r = await fetchUrl(`https://chatgpt.com/backend-api/share/${shareId}`, {
+        'Accept': 'application/json'
+      })
+
+      if (r.status === 200) {
+        try {
+          const data = JSON.parse(r.body)
+          title = data.title || 'Shared ChatGPT Chat'
+          const mapping = data.mapping || {}
+          const nodes = Object.values(mapping).filter((n) => n.message?.content?.parts?.length)
+          nodes.sort((a, b) => (a.message?.create_time || 0) - (b.message?.create_time || 0))
+          for (const node of nodes) {
+            const msg = node.message
+            if (!msg) continue
+            const content = msg.content?.parts?.filter((p) => typeof p === 'string').join(' ') || ''
+            const role = msg.author?.role === 'user' ? 'user' : 'assistant'
+            if (content.trim() && role !== 'system') messages.push({ role, content })
+          }
+        } catch(e) {
+          return res.status(400).json({ error: 'Could not parse ChatGPT share response.' })
+        }
+      } else {
+        return res.status(400).json({ error: `ChatGPT returned status ${r.status}. Link may be private or expired.` })
+      }
+    }
+
+    // ── UNSUPPORTED ────────────────────────────────────────────────────
+    else {
+      return res.status(400).json({ error: 'Unsupported URL. Supported: claude.ai share links, chatgpt.com share links.' })
+    }
+
+    if (!messages.length) {
+      return res.status(400).json({ error: 'No messages found in shared conversation.' })
+    }
+
+    const { chat } = await saveChat(title, platform, messages)
+    res.json({ ok: true, chat_id: chat.id, title, messages: messages.length, platform })
+  } catch(err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/import/status — check if import route is live
+router.get('/status', (req, res) => {
+  res.json({ ok: true, supported: ['claude', 'chatgpt', 'gemini', 'url'] })
 })
 
 export default router
